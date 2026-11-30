@@ -34,18 +34,37 @@ jobs:
       RUN_ID: ${{ github.run_id }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
+      - name: Skip failures caused by unavailable runners
+        id: infra
+        env:
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          # A job that GitHub never assigned to a runner has runner_id 0 and no
+          # steps. If every failed job is like that, nothing in the code broke.
+          gh api --paginate "repos/$REPO/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs" --jq '.jobs[] | select(.status == "completed" and (.conclusion == "failure" or .conclusion == "cancelled" or .conclusion == "timed_out")) | [.name, .runner_id, (.steps | length)] | @tsv' > failed-jobs.tsv
+          cat failed-jobs.tsv
+          if [ -s failed-jobs.tsv ] && awk -F'\t' '$2 != 0 && $3 != 0 { real = 1 } END { exit real }' failed-jobs.tsv; then
+            echo "only_infra=true" >> "$GITHUB_OUTPUT"
+            echo "Every failed job was never assigned a runner (GitHub capacity). No issue opened; re-run the failed jobs." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "only_infra=false" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/checkout@v7
+        if: steps.infra.outputs.only_infra != 'true'
         with:
           fetch-depth: 2
       - uses: actions/setup-python@v7
+        if: steps.infra.outputs.only_infra != 'true'
         with:
           python-version: "3.12"
       - name: Collect the failed log and the changed files
+        if: steps.infra.outputs.only_infra != 'true'
         run: |
           gh run view "$RUN_ID" --repo "$REPO" --log-failed > failed.log 2>/dev/null || true
           git diff --name-only HEAD~1 HEAD > changed.txt 2>/dev/null || true
           git clone -q --depth 1 https://github.com/pablosancheznunez/research-tools-ops /tmp/ops
       - name: Triage
+        if: steps.infra.outputs.only_infra != 'true'
         id: triage
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
@@ -54,6 +73,7 @@ jobs:
           python /tmp/ops/scripts/triage.py failed.log changed.txt .github/CODEOWNERS > issue.md
           cat issue.md >> "$GITHUB_STEP_SUMMARY"
       - name: Open or update the issue
+        if: steps.infra.outputs.only_infra != 'true'
         env:
           RISK: ${{ steps.triage.outputs.risk }}
         run: |
